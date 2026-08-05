@@ -12,7 +12,7 @@ This proposal adds that missing half in two parts.
 
 MLflow's webhook system currently supports [15 event types](https://mlflow.org/docs/latest/self-hosting/webhooks/), and every one of them belongs to the model registry, prompt registry, or gateway budgets. The observability side of MLflow cannot notify anyone of anything: an evaluation score can collapse, issue detection can find a critical problem, traces can start erroring, and the only way to find out is to open the UI.
 
-Part 1 extends the existing webhook system with events for exactly those situations: an evaluation score crossing a threshold, issue detection finding or updating an issue, and traces completing with errors. It reuses the delivery infrastructure MLflow already ships (HMAC signing, retries, SSRF protection) and adds nothing else. This is the piece maintainers have already asked for, and it is useful on its own even if nothing from Part 2 is ever built.
+Part 1 extends the existing webhook system with events for exactly those situations: an evaluation score crossing a threshold, issue detection finding or updating an issue, and traces completing with errors. It reuses the webhook delivery infrastructure MLflow already ships and adds nothing else. This is the piece maintainers have already asked for, and it is useful on its own even if nothing from Part 2 is ever built.
 
 ## Part 2: Improvement Workflow
 
