@@ -26,10 +26,10 @@ client = MlflowClient()
 client.create_webhook(
     name="prod-quality-alert",
     url="https://ops.example.com/mlflow/quality",
-    events=["trace_assessment.threshold_breached"],
+    events=["trace_feedback.threshold_breached"],
     filter_config={
         "experiment_ids": ["12345"],
-        "assessment_name": "correctness",
+        "feedback_name": "correctness",
         "threshold": 0.7,
         "direction": "below",
         "window_size": 10,
@@ -43,13 +43,13 @@ The payload follows the same envelope every existing webhook uses (`entity`, `ac
 
 ```json
 {
-    "entity": "trace_assessment",
+    "entity": "trace_feedback",
     "action": "threshold_breached",
     "timestamp": "2026-08-04T15:30:00Z",
     "data": {
         "experiment_id": "12345",
         "trace_id": "tr-abc123",
-        "assessment_name": "correctness",
+        "feedback_name": "correctness",
         "value": 0.45,
         "rolling_average": 0.62,
         "threshold": 0.7,
@@ -62,25 +62,49 @@ The payload follows the same envelope every existing webhook uses (`entity`, `ac
 
 ### The problem
 
-MLflow already runs the expensive half of production quality monitoring. Automatic evaluations execute LLM judges server-side on sampled live traces and write the results as assessments. Issue detection analyzes traces and produces clustered issues with severity and root-cause summaries. Both answer the question "is my agent degrading, and why." Neither can tell anyone the answer.
+MLflow already runs the expensive half of production quality monitoring. Automatic evaluations execute LLM judges server-side on sampled live traces and write the results as feedback — assessments of type Feedback with source `LLM_JUDGE`. Issue detection analyzes traces and produces clustered issues with severity and root-cause summaries. Both answer the question "is my agent degrading, and why." Neither can tell anyone the answer.
 
 This creates three problems:
 
 1. **Quality regressions are discovered late.** A judge score can collapse at 2am, and the team finds out whenever someone next opens the experiment page. The time between "MLflow knew" and "a human knew" is unbounded.
 2. **The evaluation spend is underused.** Users pay for judge inference on production traces, then poll a UI to see the results. The scores exist at the exact moment they are written; there is no way to act on them at that moment.
-3. **No automation can be built on top.** Teams that want to react to quality signals — re-run a test suite, open a ticket, trigger an analysis — have nothing to hook into. The webhook system exists, but none of its events cover traces, assessments, or issues.
+3. **No automation can be built on top.** Teams that want to react to quality signals — re-run a test suite, open a ticket, trigger an analysis — have nothing to hook into. The webhook system exists, but none of its events cover traces, feedback, or issues.
 
-### User journeys
+### User journey
 
-#### Get alerted when production quality drops
+One incident, end to end. A team runs a support agent in production, traced to MLflow, with automatic evaluations scoring correctness on sampled traffic.
 
-A team runs a support agent in production with automatic evaluations scoring correctness on sampled traces.
+1. **Setup.** The team creates the quality webhook with a threshold rule (the basic example above) and an error webhook pointed at PagerDuty:
 
-1. Create a webhook with a threshold rule (the basic example above), or use the UI: MLflow's settings already include a webhooks management page where the new events appear in the event picker, with a form for the threshold rule instead of hand-written configuration.
+   ```python
+   client.create_webhook(
+       name="support-agent-errors",
+       url="https://events.pagerduty.com/v2/enqueue",
+       events=["trace.errored"],
+       filter_config={"experiment_ids": ["12345"], "cooldown_seconds": 300},
+   )
+   ```
 
-   **UI path:** the experiment page offers **Set up alert** whenever automatic evaluations are running, pre-filled with the registered judge's name and a default threshold — one step from "scoring is on" to "someone gets notified when scores drop."
+   **UI path:** both webhooks can also be created in the UI — see the [UI section](#ui) below.
 
-2. One Tuesday, a model deprecation breaks a tool call and correctness scores collapse. When the rolling average of the last 10 scores drops below 0.7, MLflow sends the webhook. The team's Slack channel shows:
+2. **The incident.** At 2am, a provider deprecates the model identifier one of the agent's tools uses. Runs start failing, and each failed trace arrives at the server with state `ERROR`. The first one fires the error webhook:
+
+   ```json
+   {
+       "entity": "trace",
+       "action": "errored",
+       "timestamp": "2026-08-05T02:14:11Z",
+       "data": {
+           "experiment_id": "12345",
+           "trace_id": "tr-err456",
+           "error": "The model 'gpt-4o-mini' does not exist or you do not have access to it."
+       }
+   }
+   ```
+
+   The on-call engineer is paged with a direct link to the failing execution. The cooldown means an agent failing on every request produces one page, not hundreds.
+
+3. **The quality signal.** Not every request hits the broken tool, so the agent limps along answering worse. As automatic evaluations score the sampled traffic, the correctness rolling average crosses the threshold and the quality webhook fires. The team's endpoint routes it to Slack:
 
    ```
    MLflow quality alert
@@ -89,61 +113,52 @@ A team runs a support agent in production with automatic evaluations scoring cor
    View traces: https://mlflow.example.com/experiments/12345/traces
    ```
 
-3. The engineer clicks through to the failing traces and investigates. What happens next is up to the team — the webhook's job was to make the signal available within minutes instead of whenever someone next looked.
+4. **The aftermath.** In the morning, the team runs issue detection over the night's traces. The run writes a new issue — "tool call failures in `summarize_ticket`, 34 traces affected, severity high" — and `trace_issue.created` fires into the CI webhook the team configured, which re-runs that tool's test suite and posts the result on the tracking ticket. A run that finds nothing sends nothing.
 
-The `window_size` option triggers on a rolling average rather than a single score, because judge scores on individual traces are noisy. `cooldown_seconds` stops repeat firing while quality stays degraded — a bad hour becomes one or two notifications, not hundreds. Both are optional; without them the rule fires per assessment, which suits low-traffic experiments.
+5. What happens after each signal is up to the team — a page, a Slack triage, a CI run, or an automated remediation pipeline. The webhooks' job was to make each signal available at the moment MLflow knew, instead of whenever someone next opened the UI.
 
-#### Page the on-call when the agent starts erroring
+The `window_size` option triggers on a rolling average rather than a single score, because judge scores on individual traces are noisy. `cooldown_seconds` stops repeat firing while quality stays degraded. Both are optional; without them the rule fires on every score, which suits low-traffic experiments.
 
-A financial services team runs a trade reconciliation agent. If it fails, trades do not reconcile, and that is a compliance problem — they need a page, not a Slack message.
+### What MLflow stores
 
-1. Create a webhook on the error event, pointed at PagerDuty:
+The webhook entities themselves already exist; this proposal adds two small pieces of state, kept in the SQL backend the webhook system already requires and deleted with their webhook:
 
-   ```python
-   client.create_webhook(
-       name="reconciliation-agent-errors",
-       url="https://events.pagerduty.com/v2/enqueue",
-       events=["trace.errored"],
-       filter_config={"experiment_ids": ["trade-reconciliation"], "cooldown_seconds": 300},
-   )
-   ```
+1. **When each rule last fired**, to enforce `cooldown_seconds` — used by both the threshold event and `trace.errored`.
+2. **The last `window_size` scores** per threshold rule, so the rolling average can be evaluated the moment a new score is written, without re-querying past feedback.
 
-2. The agent's runs start failing, and each trace arrives at the server marked with state `ERROR`. MLflow fires the webhook:
+This is the first webhook feature that keeps state between deliveries. The footprint is one row per rule, plus one small score buffer per threshold rule.
 
-   ```json
-   {
-       "entity": "trace",
-       "action": "errored",
-       "timestamp": "2026-08-04T16:02:11Z",
-       "data": {
-           "experiment_id": "trade-reconciliation",
-           "trace_id": "tr-err456",
-           "error": "Connection refused: reconciliation-service:8080"
-       }
-   }
-   ```
+### UI
 
-3. The on-call engineer is paged with a direct link to the failing execution. The cooldown means an agent failing on every request produces one page, not hundreds.
+MLflow's settings already include a webhooks management page ([added March 2026](https://github.com/mlflow/mlflow/pull/21483)) where webhooks are created, edited, and tested. This RFC extends it in two ways:
 
-#### Wire issue detection into the team's own automation
+1. The event picker gains the four new events, and selecting the threshold event shows a form for the rule — judge, threshold, direction, window, cooldown — instead of hand-written configuration.
+2. A new **Set up alert** entry point on the experiment page, shown when automatic evaluations are running, pre-filled with the registered judge and a default threshold — one step from "scoring is on" to "someone gets notified when scores drop."
 
-A team wants their test suite re-run whenever issue detection finds a new problem cluster, to check whether it reproduces outside production.
-
-1. Create a webhook on `trace_issue.created`, pointed at a CI endpoint (a GitHub Actions dispatch URL, for example).
-2. When a detection run completes and writes a new issue — say "tool call failures in `search_documents`, 14 traces affected, severity high" — the event carries the issue id, title, severity, and affected-trace count. The CI job runs the relevant tests and posts its result back on the team's tracking issue.
-3. A run that finds nothing sends nothing. Silence means "ran, found nothing new."
+Both additions are just forms that call the existing webhook API — **Set up alert** creates an ordinary webhook, the same one the Python example creates. No new alerting system is added behind the UI.
 
 ### How the events fire
 
+The events being added, and where each one fires:
+
+| Event | Fires from |
+|---|---|
+| `trace_feedback.threshold_breached` | The online scoring job (automatic evaluations), immediately after it writes a judge score — server-internal, not a public API endpoint. Scores logged manually through the feedback API do not trigger it. |
+| `trace_issue.created` | Completion of an issue detection run that wrote a new issue — the event fires regardless of how the run was started. |
+| `trace_issue.updated` | An existing issue's severity or lifecycle state changing. |
+| `trace.errored` | The trace ingestion path, when a trace is persisted with state `ERROR`. |
+
+Webhook events are validated against fixed entity and action lists, so this adds three entities (`trace`, `trace_feedback`, `trace_issue`) and two actions (`errored`, `threshold_breached`) to those lists. Note that only `trace.errored` fires from a public API endpoint; the other events fire from server-side jobs.
+
 This proposal adds no background services: no scheduler, no monitor, no process watching the database. Each event is sent by code MLflow already runs, at the moment that code saves something — which is the same firing model the existing 15 events use.
 
-**`trace_assessment.threshold_breached` fires when a judge score is saved and trips a rule.** Automatic evaluations already run a scoring job inside the server: it picks up new traces, runs the LLM judges on a sample, and saves each score. This RFC adds one step right after that save — check the webhook rules for this experiment and assessment, and send the event if the score or its rolling average crosses the threshold. Alerts are therefore only as fresh as the scoring behind them: latency is the scoring cadence plus delivery. This also holds up as the job framework ([RFC-0002](https://github.com/mlflow/rfcs/blob/main/rfcs/0002-job-executor-plugins/0002-job-executor-plugins.md)) evolves — whether scoring runs inside the server process or, once the [Docker and Kubernetes executors](https://github.com/mlflow/rfcs/pull/3) land, in its own container, the score is saved back through the server, and that is where the rule check and the webhook send happen. Webhook secrets never leave the server.
+**`trace_feedback.threshold_breached` fires when a judge score is saved and trips a rule.** Automatic evaluations already run a scoring job inside the server: it picks up new traces, runs the LLM judges on a sample, and saves each score. This RFC adds one step right after that save — check the webhook rules for this experiment and feedback name, and send the event if the score or its rolling average crosses the threshold. Alerts are therefore only as fresh as the scoring behind them: latency is the scoring cadence plus delivery. This also holds up as the job framework ([RFC-0002](https://github.com/mlflow/rfcs/blob/main/rfcs/0002-job-executor-plugins/0002-job-executor-plugins.md)) evolves — whether scoring runs inside the server process or, once the [Docker and Kubernetes executors](https://github.com/mlflow/rfcs/pull/3) land, in its own container, the score is saved back through the server, and that is where the rule check and the webhook send happen. Webhook secrets never leave the server.
 
 **`trace_issue.created` and `trace_issue.updated` fire when a detection run saves its findings.** The events hang off the end of the run, not the button that started it — so when detection is eventually started by an API call or a schedule instead of a person, the same events fire with no changes.
 
-**`trace.errored` fires when a failed trace is saved.** Successful traces send nothing.
+**`trace.errored` fires when a failed trace is saved — and only then.** The trigger is the trace itself being persisted with state `ERROR`. A trace that completes `OK` with an errored span inside it — a tool call that failed but the agent recovered — does not fire the event: those recovered failures surface through the judge scores and issue detection's execution category instead, and firing on every span error would flood busy agents with events. A span-level error event can be revisited if demand appears.
 
-A per-assessment event that fires on every judge score is deliberately not included: it would fire once per judge per sampled trace, a volume profile unlike any existing webhook event, and dashboards that want a firehose are better served by querying the tracking API.
+An event that fires on every individual judge score is deliberately not included: it would fire once per judge per sampled trace, a volume profile unlike any existing webhook event, and dashboards that want a firehose are better served by querying the tracking API.
 
 ### Out of scope
 
@@ -154,6 +169,6 @@ A per-assessment event that fires on every judge score is deliberately not inclu
 
 # Open questions
 
-1. Should alert rules be configured on each webhook (the smallest change, matching how webhooks work today), or become their own concept that a user defines once and points at several destinations — Slack and PagerDuty from one rule?
+1. Should alert rules be configured on each webhook (the smallest change, matching how webhooks work today), or become their own concept that a user defines once and points at several destinations — Slack and PagerDuty from one rule? Compound conditions push strongly toward the latter: an experiment runs multiple scorers, and a team may want to alert only when several conditions hold together or when any one of them does (AND/OR across conditions, each with its own aggregate and window — count-based or time-based). That no longer fits naturally in a single webhook's filter, so the initial proposal keeps single-condition rules and leaves the rule primitive to the detailed design.
 2. Should an alert also fire when data stops arriving entirely? An agent that produces no traces at all is arguably the worst failure, and a rule that only evaluates when scores are written stays silent through it.
 3. Should the issue detection endpoints be stabilized and documented as part of this work, so consumers of the issue events have a supported way to look up the issues they reference?
